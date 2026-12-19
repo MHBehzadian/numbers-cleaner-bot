@@ -22,7 +22,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from telethon import Button, TelegramClient, events, types, utils
-from telethon.errors import RPCError
+from telethon.errors import MessageDeleteForbiddenError, RPCError
 
 import rules
 from store import TABS, Store
@@ -84,6 +84,10 @@ client = TelegramClient(str(BASE / "data" / "bot"), API_ID, API_HASH,
                         connection_retries=10, auto_reconnect=True)
 client.flood_sleep_threshold = 300  # FloodWait های کوتاه را خودش صبر می‌کند
 
+# اکانت شخصی شما (اختیاری): با login.py وصل می‌شود و فقط برای حذف پیام‌ها استفاده می‌شود
+USER_SESSION = BASE / "data" / "user"
+user_client = None
+
 state: dict[int, str] = {}   # admin_id -> چیزی که منتظرش هستیم
 busy = asyncio.Lock()        # اسکن و حذف هم‌زمان اجرا نشوند
 
@@ -144,7 +148,8 @@ def menu_view():
         f"🔁 تکراری: <b>{c['dup']}</b>\n"
         f"❓ نامشخص: <b>{c['unsure']}</b>\n"
         f"⏭ کنار گذاشته (Task ✅✅ / Task ❌): {c['done']}\n"
-        f"🧹 حذف‌شده تا الان: {c['deleted']}\n\n"
+        f"🧹 حذف‌شده تا الان: {c['deleted']}\n"
+        f"حذف با: {'👤 اکانت شما' if user_client else '🤖 ربات'}\n\n"
         f"در حال حاضر <b>{c['selected']}</b> پیام برای حذف انتخاب شده.\n"
         "اول هر بخش را بررسی کنید، بعد «حذف انتخاب‌شده‌ها» را بزنید."
     )
@@ -340,8 +345,26 @@ async def scan(status_msg, full=False):
         buttons=[[Button.inline("🏠 منو و بررسی", b"m")]])
 
 
-async def delete_selected(event):
+async def pick_deleter():
+    """اگر اکانت شما وصل باشد با آن حذف می‌کند (محدودیت ربات‌ها را ندارد)، وگرنه با ربات."""
+    if user_client is not None:
+        cid = store.get("channel_id")
+        if cid:
+            peer = types.PeerChannel(int(cid))
+            try:
+                return user_client, await user_client.get_input_entity(peer), "اکانت شما"
+            except ValueError:
+                try:
+                    await user_client.get_dialogs()  # کانال را در کش اکانت پیدا کن
+                    return user_client, await user_client.get_input_entity(peer), "اکانت شما"
+                except (ValueError, RPCError) as e:
+                    log.warning("user account cannot see the channel: %s", e)
     ch = await get_channel()
+    return client, ch, "ربات"
+
+
+async def delete_selected(event):
+    deleter, ch, who = await pick_deleter()
     if not ch:
         await event.respond("❌ کانال وصل نیست.")
         return
@@ -351,28 +374,67 @@ async def delete_selected(event):
         return
     await client.send_file(event.chat_id, csv_file(sel, "backup_deleted.csv"),
                            caption=f"🗂 پشتیبان {len(sel)} پیامی که الان حذف می‌شوند")
-    status = await event.respond(f"🧹 در حال حذف {len(sel)} پیام…")
-    ids = [r["msg_id"] for r in sel]
-    done = 0
+    status = await event.respond(f"🧹 در حال حذف {len(sel)} پیام با {who}…")
+    # جدیدترها اول: اگر تلگرام به‌خاطر قدیمی بودن اجازه ندهد، از یک جا به بعد همه رد می‌شوند
+    ids = sorted((r["msg_id"] for r in sel), reverse=True)
+    ok, failed, gave_up, streak = [], [], False, 0
     for i in range(0, len(ids), 100):
         chunk = ids[i:i + 100]
         try:
-            await client.delete_messages(ch, chunk)
+            await deleter.delete_messages(ch, chunk)
+            store.mark_deleted(chunk)
+            ok += chunk
+        except MessageDeleteForbiddenError:
+            # تلگرام یکی از پیام‌های این دسته را اجازه نداد؛ یکی‌یکی امتحان کن
+            for mid in chunk:
+                try:
+                    await deleter.delete_messages(ch, [mid])
+                    store.mark_deleted([mid])
+                    ok.append(mid)
+                    streak = 0
+                except MessageDeleteForbiddenError:
+                    failed.append(mid)
+                    streak += 1
+                await asyncio.sleep(0.3)
+                if streak >= 20:  # ۲۰ رد پشت سر هم: بقیه (قدیمی‌ترها) هم حذف نمی‌شوند
+                    gave_up = True
+                    break
         except RPCError as e:
             log.exception("delete failed")
+            store.reclassify()
             await status.edit(
-                f"❌ حذف متوقف شد بعد از {done} پیام.\nخطا: <code>{esc(e)}</code>\n\n"
+                f"❌ حذف متوقف شد بعد از {len(ok)} پیام.\nخطا: <code>{esc(e)}</code>\n\n"
                 "مطمئن شوید ربات در کانال ادمین است و دسترسی Delete messages دارد.",
                 parse_mode="html", buttons=[[Button.inline("🏠 منو", b"m")]])
-            store.reclassify()
             return
-        store.mark_deleted(chunk)
-        done += len(chunk)
-        if i and (i // 100) % 3 == 0:
-            await status.edit(f"🧹 حذف شد: {done} از {len(ids)}")
+        if gave_up:
+            break
+        try:
+            await status.edit(f"🧹 حذف شد: {len(ok)} از {len(ids)}" +
+                              (f"   ⚠️ اجازه نداد: {len(failed)}" if failed else ""))
+        except RPCError:
+            pass
         await asyncio.sleep(1)
     store.reclassify()  # تکراری‌ها دوباره حساب شوند
-    await status.edit(f"✅ {done} پیام از کانال حذف شد.",
+
+    text = f"✅ {len(ok)} پیام از کانال حذف شد."
+    if failed:
+        not_tried = len(ids) - len(ok) - len(failed)
+        text += (f"\n\n⚠️ تلگرام اجازه حذف {len(failed)} پیام را به {who} نداد"
+                 + (f" و {not_tried} پیام دیگر امتحان نشد" if gave_up and not_tried else "") + ".\n"
+                 "این پیام‌ها هنوز انتخاب شده‌اند و دفعه بعد دوباره امتحان می‌شوند.\n\n")
+        if deleter is client:
+            text += ("معمولاً علتش این است که تلگرام به ربات‌ها اجازه نمی‌دهد پیام‌های قدیمی‌تر از "
+                     "۴۸ ساعت را پاک کنند.\n<b>راه حل:</b> یک بار اکانت خودتان (صاحب یا ادمین کانال) را "
+                     "روی سرور وصل کنید تا حذف با اکانت شما انجام شود:\n"
+                     "<code>sudo .venv/bin/python login.py</code>\n"
+                     "<code>sudo systemctl restart numbers-cleaner-bot</code>")
+        else:
+            text += "مطمئن شوید اکانت شما در کانال ادمین است و دسترسی Delete messages دارد."
+        bad = {r["msg_id"]: r for r in sel}
+        await client.send_file(event.chat_id, csv_file([bad[m] for m in failed], "not_deleted.csv"),
+                               caption="لیست پیام‌هایی که حذف نشدند")
+    await status.edit(text, parse_mode="html",
                       buttons=[[Button.inline("📤 خروجی باقیمانده‌ها", b"e")],
                                [Button.inline("🏠 منو", b"m")]])
 
@@ -564,10 +626,28 @@ async def on_channel_delete(event):
 
 
 # ============================================================================
+async def start_user_client():
+    global user_client
+    if not Path(str(USER_SESSION) + ".session").exists():
+        return
+    uc = TelegramClient(str(USER_SESSION), API_ID, API_HASH,
+                        proxy=parse_proxy(os.getenv("PROXY", "")),
+                        connection_retries=10, auto_reconnect=True)
+    uc.flood_sleep_threshold = 300
+    await uc.connect()
+    if await uc.is_user_authorized():
+        user_client = uc
+        log.info("user account connected; deletions will use it")
+    else:
+        log.warning("data/user.session is not logged in; run login.py again")
+        await uc.disconnect()
+
+
 async def main():
     await client.start(bot_token=BOT_TOKEN)
     me = await client.get_me()
     log.info("bot @%s started", me.username)
+    await start_user_client()
     for a in ADMINS:
         try:
             await client.send_message(a, "🤖 ربات پاک‌سازی روشن شد. /start")
