@@ -280,6 +280,19 @@ async def show(event, view, edit=True):
 # ============================================================================
 # اسکن و حذف
 # ============================================================================
+async def probe_ahead(ch, cur):
+    """بعد از یک فاصله خالی، جلوتر را نمونه‌برداری می‌کند تا ببیند پیامی هست یا نه.
+    (اگر پیام‌های زیادی پشت سر هم پاک شده باشند، اسکن نباید آنجا تمام شود.)
+    بزرگ‌ترین آیدی پیدا شده را برمی‌گرداند، یا None."""
+    for step in (10, 100, 1000):  # تا ~۱۰۰ هزار پیام جلوتر
+        ids = [cur + step * k for k in range(1, 101)]
+        msgs = await client.get_messages(ch, ids=ids)
+        real = [i for i, m in zip(ids, msgs) if m is not None and not isinstance(m, types.MessageEmpty)]
+        if real:
+            return max(real)
+    return None
+
+
 async def scan(status_msg, full=False):
     ch = await get_channel()
     if not ch:
@@ -289,7 +302,12 @@ async def scan(status_msg, full=False):
     must_reach = int(store.get("max_seen", 0))
     cur, empty, found, last_real, batches = start, 0, 0, start - 1, 0
     gone = []
-    while empty < STOP_AFTER_EMPTY or cur <= must_reach:
+    while True:
+        if empty >= STOP_AFTER_EMPTY and cur > must_reach:
+            ahead = await probe_ahead(ch, cur)
+            if ahead is None:
+                break
+            must_reach, empty = ahead, 0  # پیام جلوتر هست: تا آنجا ادامه بده
         ids = list(range(cur, cur + 100))
         msgs = await client.get_messages(ch, ids=ids)
         for mid, m in zip(ids, msgs):
@@ -315,7 +333,8 @@ async def scan(status_msg, full=False):
     store.reclassify()
     c = store.counts()
     await status_msg.edit(
-        f"✅ اسکن تمام شد. {found} پیام شماره‌دار خوانده شد.\n\n"
+        f"✅ اسکن تمام شد. {found} پیام شماره‌دار خوانده شد.\n"
+        f"آخرین پیام کانال که پیدا شد: {max(last_real, start - 1)}\n\n"
         f"✅ مرتبط: {c['keep']}   🗑 نامرتبط: {c['remove']}   🔁 تکراری: {c['dup']}   "
         f"❓ نامشخص: {c['unsure']}",
         buttons=[[Button.inline("🏠 منو و بررسی", b"m")]])
@@ -434,8 +453,14 @@ async def on_private_text(event):
         remember_channel(ent)
         store.set("channel_target", f"-100{fwd.from_id.channel_id}")
         state.pop(event.sender_id, None)
-        await event.respond("✅ کانال تنظیم شد. حالا «🔍 اسکن کانال» را بزنید.",
-                            buttons=[[Button.inline("🏠 منو", b"m")]])
+        post_id = fwd.channel_post or 0
+        if post_id > int(store.get("max_seen", 0)):
+            store.set("max_seen", post_id)  # اسکن حداقل تا این پیام ادامه پیدا می‌کند
+        await event.respond(
+            f"✅ کانال تنظیم شد (این پست شماره {post_id} است).\n"
+            "اسکن حتماً تا این پیام جلو می‌رود؛ برای اطمینان آخرین پست کانال را فوروارد کنید.\n"
+            "حالا «🔍 اسکن کانال» را بزنید.",
+            buttons=[[Button.inline("🔍 اسکن کانال", b"s")], [Button.inline("🏠 منو", b"m")]])
         return
     if state.get(event.sender_id) == "channel":
         store.set("channel_target", event.raw_text.strip())
